@@ -2,7 +2,7 @@
 (function () {
   'use strict';
   const C = window.Core;
-  const VERSION = '1.0.0';
+  const VERSION = '1.1.0';
   const STORES = ['products', 'orders', 'customers', 'payments', 'expenses', 'log'];
   const FUND = C.FUND;
 
@@ -71,6 +71,7 @@
     cart: LS.get('cart', null) || emptyCart(),
     reportMode: 'day', reportDay: null, reportMonth: null, expMonth: null,
     more: null, creditQ: '', logQ: '', modal: null, form: null,
+    cat: LS.get('cat', 'all'), updateReady: false,
     su: null,
   };
 
@@ -80,11 +81,11 @@
   const nameOf = (id) => (id === FUND ? 'صندوق مجموعه' : (partnerById(id) || {}).name || '');
   const who = (rec, key) => nameOf(rec[key || 'by']) || rec[(key || 'by') + 'Name'] || '؟';
   const customerById = (id) => D.customers.find((c) => c.id === id);
-  const sharePct = (p) => {
-    const sum = C.sumBy(settings.partners, (x) => Number(x.share) || 0) || 1;
-    return ((Number(p.share) || 0) / sum) * 100;
-  };
-  const products = () => D.products.slice().sort((a, b) => (a.sort || 0) - (b.sort || 0));
+  const catOf = (p) => p.category || 'other';
+  const catRank = (p) => (C.CAT_ORDER[catOf(p)] ?? 9);
+  const products = () => D.products.slice().sort((a, b) => catRank(a) - catRank(b) || (a.sort || 0) - (b.sort || 0));
+  // سهم شرکا همیشه مساوی است
+  const equalPartners = () => settings.partners.map((p) => Object.assign({}, p, { share: 1 }));
   const saveCart = () => LS.set('cart', UI.cart);
   const cartSubtotal = () => C.sumBy(UI.cart.lines, (l) => l.price * l.qty);
   const cartTotal = () => Math.max(0, cartSubtotal() - (UI.cart.discount || 0));
@@ -146,6 +147,23 @@
     r.updatedAt = r.at;
     D.log.push(r);
     try { await putMany('log', [r]); } catch (e) { /* ثبت تاریخچه نباید کار اصلی را خراب کند */ }
+  }
+
+  // منوی پیش‌فرض (طعم‌های قلیان و ...) را اگر نیست اضافه می‌کند و به محصولات قدیمی دسته می‌دهد.
+  // زمان ویرایش (updatedAt) عمداً قدیمی می‌ماند تا قیمتی که در گوشی دیگری ثبت شده، موقع ادغام پاک نشود.
+  async function ensureCatalog() {
+    if (!settings) return;
+    const fix = [];
+    for (const p of D.products) if (!p.category) { p.category = C.guessCategory(p.name); fix.push(p); }
+    const ids = new Set(D.products.map((p) => p.id));
+    const names = new Set(D.products.map((p) => norm(p.name)));
+    for (const d of C.DEFAULT_PRODUCTS) {
+      if (ids.has(d.id) || names.has(norm(d.name))) continue;
+      const p = { id: d.id, name: d.name, category: d.category, price: 0, active: true, sort: d.sort, createdAt: now(), updatedAt: 1 };
+      D.products.push(p);
+      fix.push(p);
+    }
+    if (fix.length) await putMany('products', fix);
   }
 
   // ---------- پیام کوتاه، پنجره، تأیید ----------
@@ -262,8 +280,8 @@
   function navHTML() {
     const openN = D.orders.filter((o) => !o.deleted && o.status === 'open').length;
     const tabs = [['order', 'سفارش', IC.order, openN], ['credit', 'نسیه', IC.credit], ['expense', 'خرج', IC.expense], ['report', 'گزارش', IC.report], ['more', 'بیشتر', IC.more]];
-    return '<nav class="nav"><div class="nav-in">' + tabs.map((t) => '<button class="' + (UI.tab === t[0] ? 'on' : '') + '" data-act="tab" data-tab="' + t[0] + '">' + t[2] +
-      (t[3] ? '<span class="dot">' + fa(t[3]) + '</span>' : '') + t[1] + '</button>').join('') + '</div></nav>';
+    return '<nav class="nav"><div class="nav-in">' + tabs.map((t) => '<button class="' + (UI.tab === t[0] ? 'on' : '') + '" data-act="tab" data-tab="' + t[0] + '"><span class="ico">' + t[2] +
+      (t[3] ? '<span class="dot">' + fa(t[3]) + '</span>' : '') + '</span>' + t[1] + '</button>').join('') + '</div></nav>';
   }
   function viewHTML() {
     switch (UI.tab) {
@@ -299,6 +317,7 @@
     const t = today();
     const y = C.addDays(t, -1);
     let h = '';
+    if (UI.updateReady) h += '<div class="banner info"><div class="grow">نسخه‌ی جدید برنامه رسید.</div><button class="btn sm primary" data-act="reloadApp">به‌روزرسانی</button></div>';
     if (D.orders.some((o) => o.businessDay === y && !o.deleted) && (state.lastReportDay || '') < y) {
       h += '<div class="banner"><div class="grow">گزارش ' + C.fmtDay(y) + ' هنوز فرستاده نشده.</div><button class="btn sm primary" data-act="shareDaily" data-day="' + y + '">ارسال</button></div>';
     }
@@ -314,9 +333,8 @@
   function initSetupState() {
     UI.su = {
       shop: '',
-      partners: [0, 1, 2].map(() => ({ name: '', pin: '', share: '' })),
+      partners: [0, 1, 2].map(() => ({ name: '', pin: '' })),
       holder: 0,
-      products: [{ name: 'قلیان', price: '' }, { name: 'املت', price: '' }, { name: 'چای', price: '' }],
     };
   }
   function setupHTML() {
@@ -324,19 +342,20 @@
     const s = UI.su;
     const pRows = s.partners.map((p, i) =>
       '<div class="prow"><div><label class="f">شریک ' + fa(i + 1) + '</label><input class="input" data-su="partners.' + i + '.name" value="' + esc(p.name) + '" placeholder="اسم"></div>' +
-      '<div><label class="f">رمز ۴ رقمی</label><input class="input center" data-su="partners.' + i + '.pin" value="' + esc(p.pin) + '" inputmode="numeric" maxlength="4" placeholder="••••"></div>' +
-      '<div><label class="f">سهم٪</label><input class="input center" data-su="partners.' + i + '.share" value="' + esc(p.share) + '" inputmode="decimal" placeholder="مساوی"></div></div>').join('');
-    const prRows = s.products.map((p, i) =>
-      '<div class="prow" style="grid-template-columns:1fr 1fr"><div><input class="input" data-su="products.' + i + '.name" value="' + esc(p.name) + '" placeholder="اسم محصول"></div>' +
-      '<div><input class="input money" data-su="products.' + i + '.price" value="' + esc(p.price) + '" inputmode="numeric" placeholder="قیمت (تومان)"></div></div>').join('');
+      '<div><label class="f">رمز ۴ رقمی</label><input class="input center" data-su="partners.' + i + '.pin" value="' + esc(p.pin) + '" inputmode="numeric" maxlength="4" placeholder="••••"></div></div>').join('');
+    const menu = C.CATEGORIES.map((c) => {
+      const ps = C.DEFAULT_PRODUCTS.filter((p) => p.category === c.id);
+      return ps.length ? '<div class="menu-cat cat-' + c.id + '"><div class="pcat-title">' + c.label + '</div><div class="chips">' +
+        ps.map((p) => '<span class="chip static">' + esc(p.name) + '</span>').join('') + '</div></div>' : '';
+    }).join('');
     return '<div class="gate"><img class="logo" src="icons/icon.svg" alt=""><h1>راه‌اندازی دفتر سفره‌خانه</h1>' +
       '<p class="sub">فقط یک بار انجام می‌شه. بعداً همه‌چیز از «بیشتر» قابل تغییره.</p>' +
       '<div class="card"><label class="f">اسم مجموعه</label><input class="input" data-su="shop" value="' + esc(s.shop) + '" placeholder="مثلاً سفره‌خانه سنتی ..."></div>' +
-      '<h2>شرکا</h2><div class="card">' + pRows + '<div class="hint">رمز فقط برای اینه که معلوم باشه هر چیزی رو کی ثبت کرده. سهم رو خالی بذارید یعنی مساوی.</div></div>' +
+      '<h2>شرکا</h2><div class="card">' + pRows + '<div class="hint">رمز فقط برای اینه که معلوم باشه هر چیزی رو کی ثبت کرده. سود بین سه نفر مساوی تقسیم می‌شه.</div></div>' +
       '<h2>پول صندوق (دخل و کارتخوان) دست کیه؟</h2><div class="card"><div class="chips" id="su-holder">' + holderChips() + '</div>' +
       '<div class="hint">آخر ماه، حساب «کی به کی بده» بر اساس این آدم حساب می‌شه.</div></div>' +
-      '<h2>محصولات و قیمت (تومان)</h2><div class="card">' + prRows +
-      '<button class="btn ghost block" style="margin-top:10px" data-act="suAddProduct">+ محصول دیگه</button></div>' +
+      '<h2>منوی آماده</h2><div class="card">' + menu +
+      '<div class="hint">این‌ها خودکار ساخته می‌شن. قیمت هر کدوم رو کسی که توی مغازه‌ست ثبت می‌کنه؛ اولین بار که روی یه محصول بزنه، قیمتش رو می‌پرسه. از «بیشتر › محصولات» هم می‌شه طعم یا محصول جدید اضافه یا غیرفعال کرد.</div></div>' +
       '<button class="btn primary big block" style="margin-top:18px" data-act="setupGo">شروع</button>' +
       '<div class="center" style="margin-top:14px"><button class="btn ghost" data-act="importFile">' + IC.upload + ' یا بازیابی از فایل پشتیبان</button></div>' +
       '<p class="hint center">شرکایی که می‌خوان روی گوشی خودشون ببینن، به‌جای راه‌اندازی، «بازیابی از فایل پشتیبان» رو بزنن.</p></div>';
@@ -349,7 +368,7 @@
   // ---------- ورود ----------
   function loginHTML() {
     return '<div class="gate"><img class="logo" src="icons/icon.svg" alt=""><h1>' + esc(settings.shopName) + '</h1><p class="sub">کی هستید؟</p><div class="who">' +
-      settings.partners.map((p) => '<button class="btn" data-act="pickUser" data-id="' + p.id + '">' + esc(p.name) + '</button>').join('') + '</div></div>';
+      settings.partners.map((p) => '<button class="btn" data-act="pickUser" data-id="' + p.id + '"><span class="av">' + IC.user + '</span>' + esc(p.name) + '</button>').join('') + '</div></div>';
   }
 
   // ---------- سفارش ----------
@@ -369,19 +388,45 @@
         open.map((o) => '<button class="ocard" data-act="openOrder" data-id="' + o.id + '"><b>' + esc(o.note || '#' + fa(o.no)) + '</b><small>' + esc(C.itemsSummary(o)) +
           '</small><div class="num" style="font-weight:800">' + M(C.orderTotal(o)) + '</div><small>' + ago(o.createdAt) + '</small></button>').join('') + '</div>';
     }
+    const cats = C.CATEGORIES.filter((c) => ps.some((p) => catOf(p) === c.id));
+    const cur = UI.cat !== 'all' && cats.some((c) => c.id === UI.cat) ? UI.cat : 'all';
+    const unpriced = ps.filter((p) => !p.price);
     h += '<h2>' + (UI.cart.editId ? 'افزودن به سفارش' : 'سفارش جدید') + ' <span class="count">روی محصول بزنید</span></h2>';
-    if (ps.length) {
-      h += '<div class="pgrid">' + ps.map((p) => {
-        const q = C.sumBy(UI.cart.lines.filter((l) => l.pid === p.id), (l) => l.qty);
-        return '<button class="pbtn' + (q ? ' in' : '') + '" data-act="addItem" data-id="' + p.id + '">' + (q ? '<span class="q num">' + fa(q) + '</span>' : '') +
-          '<b>' + esc(p.name) + '</b><span class="num">' + M(p.price) + '</span></button>';
-      }).join('') + '</div>';
-    } else {
-      h += '<div class="card empty">هنوز محصولی تعریف نشده. از «بیشتر › محصولات» اضافه کنید.</div>';
+    if (unpriced.length) {
+      h += '<div class="banner gold"><div class="grow">قیمت ' + fa(unpriced.length) + ' محصول هنوز ثبت نشده.</div><button class="btn sm primary" data-act="openPrices">ثبت قیمت‌ها</button></div>';
     }
+    if (cats.length > 1) {
+      h += '<div class="catbar"><button class="cchip' + (cur === 'all' ? ' on' : '') + '" data-act="setCat" data-c="all">همه</button>' +
+        cats.map((c) => '<button class="cchip cat-' + c.id + (cur === c.id ? ' on' : '') + '" data-act="setCat" data-c="' + c.id + '">' + c.label +
+          ' <small>' + fa(ps.filter((p) => catOf(p) === c.id).length) + '</small></button>').join('') + '</div>';
+    }
+    if (!ps.length) h += '<div class="card empty">هنوز محصولی تعریف نشده. از «بیشتر › محصولات» اضافه کنید.</div>';
+    else if (cur === 'all') {
+      h += cats.map((c) => (cats.length > 1 ? '<div class="pcat-title cat-' + c.id + '">' + c.label + '</div>' : '') +
+        '<div class="pgrid">' + ps.filter((p) => catOf(p) === c.id).map(pbtn).join('') + '</div>').join('');
+    } else h += '<div class="pgrid">' + ps.filter((p) => catOf(p) === cur).map(pbtn).join('') + '</div>';
     h += '<h2>سفارش‌های امروز <span class="count">' + fa(live.length) + ' سفارش · ' + M(C.sumBy(live, C.orderTotal)) + ' تومان</span></h2>';
     h += todays.length ? '<div class="list">' + todays.map((o) => orderLi(o)).join('') + '</div>' : '<div class="card empty">امروز هنوز سفارشی ثبت نشده.</div>';
     return h;
+  }
+  function pbtn(p) {
+    const q = C.sumBy(UI.cart.lines.filter((l) => l.pid === p.id), (l) => l.qty);
+    return '<button class="pbtn cat-' + catOf(p) + (q ? ' in' : '') + (p.price ? '' : ' noprice') + '" data-act="addItem" data-id="' + p.id + '">' +
+      (q ? '<span class="q num">' + fa(q) + '</span>' : '') + '<b>' + esc(p.name) + '</b><span class="price num">' + (p.price ? M(p.price) : 'قیمت؟') + '</span></button>';
+  }
+  function addToCart(p) {
+    const line = UI.cart.lines.find((l) => l.pid === p.id);
+    if (line) line.qty++;
+    else UI.cart.lines.push({ pid: p.id, name: p.name, price: p.price, qty: 1, cat: catOf(p) });
+    saveCart();
+    if (navigator.vibrate) try { navigator.vibrate(12); } catch (e) { /* */ }
+    render();
+  }
+  function catSummaryHTML(r) {
+    const cats = Object.values(r.byCat).sort((a, b) => (C.CAT_ORDER[a.id] ?? 9) - (C.CAT_ORDER[b.id] ?? 9));
+    if (!cats.length) return '';
+    return '<h2>به تفکیک دسته</h2><div class="catsum">' + cats.map((c) => '<div class="stat catstat cat-' + c.id + '"><div class="k">' + c.label +
+      '</div><div class="v num">' + fa(c.qty) + ' <span class="u">عدد</span></div><div class="u num">' + M(c.amount) + '</div></div>').join('') + '</div>';
   }
   function cartbarHTML() {
     const eo = UI.cart.editId && D.orders.find((o) => o.id === UI.cart.editId);
@@ -488,6 +533,7 @@
     h += '<div class="btns" style="margin:14px 0 4px"><button class="btn primary" data-act="shareDaily" data-day="' + day + '">' + IC.share + ' ارسال گزارش</button>' +
       '<button class="btn ghost" data-act="csvDaily" data-day="' + day + '">' + IC.download + ' فایل اکسل</button></div>';
     h += '<p class="hint center">روز کاری از ۹ صبح تا ۲ بامداده؛ سفارش‌های بعد از نیمه‌شب تا ساعت ' + fa(settings.cutoff) + ' صبح جزو همین روز حساب می‌شن.</p>';
+    h += catSummaryHTML(r);
     h += itemsTable(r);
     const users = Object.values(r.byUser).sort((a, b) => b.amount - a.amount);
     if (users.length) h += '<h2>به تفکیک ثبت‌کننده</h2>' + tableHTML(['نام', 'سفارش', 'مبلغ'], users.map((u) => ({ cells: [esc(nameOf(u.id) || u.name), fa(u.count), M(u.amount)] })));
@@ -507,7 +553,7 @@
   function monthReportHTML() {
     const cur = C.monthKey(today());
     const mk = UI.reportMonth || cur;
-    const r = C.monthlyReport(D, mk, settings.partners);
+    const r = C.monthlyReport(D, mk, equalPartners());
     const st = r.settle;
     let h = '<div class="daynav"><button class="iconbtn" data-act="rMonth" data-d="-1" aria-label="ماه قبل">' + IC.prev + '</button><div class="lbl">' + C.fmtMonth(mk) +
       '</div><button class="iconbtn" data-act="rMonth" data-d="1" aria-label="ماه بعد"' + (mk >= cur ? ' disabled' : '') + '>' + IC.next + '</button></div>';
@@ -517,7 +563,7 @@
     h += '<div class="btns" style="margin:14px 0 4px"><button class="btn primary" data-act="shareMonthly" data-m="' + mk + '">' + IC.share + ' ارسال گزارش ماه</button>' +
       '<button class="btn ghost" data-act="csvMonthly" data-m="' + mk + '">' + IC.download + ' فایل اکسل</button></div>';
     h += '<h2>حساب شرکا</h2>';
-    h += st.rows.map((row) => '<div class="card"><div class="row between"><b>' + esc(row.name) + '</b><span class="badge">سهم ' + C.pct(row.sharePct) + '٪</span></div>' +
+    h += st.rows.map((row) => '<div class="card"><div class="row between"><b>' + esc(row.name) + '</b></div>' +
       '<div class="row between small"><span class="muted">سهم از سود</span><span class="num">' + M(row.shareAmt) + '</span></div>' +
       (row.paid ? '<div class="row between small"><span class="muted">+ خرجی که از جیب داده</span><span class="num">' + M(row.paid) + '</span></div>' : '') +
       (row.took ? '<div class="row between small"><span class="muted">− برداشت از صندوق</span><span class="num">' + M(row.took) + '</span></div>' : '') +
@@ -525,12 +571,13 @@
     h += '<div class="card" style="margin-top:10px"><div class="row between" style="margin-bottom:10px"><b>مانده صندوق</b><span class="num"><b>' + M(st.fundBalance) +
       '</b> <span class="muted small">دست ' + esc(nameOf(settings.cashHolder)) + '</span></span></div>' +
       C.settlementLines(st, settings.cashHolder, nameOf).map((l) => '<div class="settle-line">' + esc(l) + '</div>').join('') + '</div>';
-    h += '<p class="hint">سود = پولی که واقعاً دریافت شده منهای همه‌ی خرج‌ها. نسیه‌ای که هنوز وصول نشده توی سود حساب نمی‌شه تا پولش برسه. «طلب از صندوق» = سهم سود + خرجی که از جیب داده − برداشت.</p>';
+    h += '<p class="hint">سود بین سه شریک مساوی تقسیم می‌شه. سود = پولی که واقعاً دریافت شده منهای همه‌ی خرج‌ها. نسیه‌ای که هنوز وصول نشده توی سود حساب نمی‌شه تا پولش برسه. «طلب از صندوق» = سهم سود + خرجی که از جیب داده − برداشت.</p>';
     if (r.perDay.length) {
       h += '<h2>روز به روز <span class="count">برای جزئیات بزنید</span></h2>' + tableHTML(['روز', 'فروش', 'دریافتی', 'خرج'],
         r.perDay.map((d) => ({ act: 'gotoDay', day: d.day, cells: [C.fmtDay(d.day, false), M(d.sales), M(d.received), M(d.expense)] })),
         ['جمع', M(r.sales), M(r.received), M(r.expense.total)]);
     }
+    h += catSummaryHTML(r);
     const cats = Object.entries(r.expense.byCat).sort((a, b) => b[1] - a[1]);
     if (cats.length) h += '<h2>خرج به تفکیک</h2>' + tableHTML(['بابت', 'مبلغ'], cats.map((c) => ({ cells: [esc(c[0]), M(c[1])] })));
     h += itemsTable(r);
@@ -553,13 +600,18 @@
   const MORE = {
     products() {
       const ps = products();
-      return '<h2>محصولات و قیمت‌ها</h2>' + (ps.length ? '<div class="list">' + ps.map((p, i) =>
-        '<div class="li"><button class="grow" style="border:0;background:none;text-align:inherit;padding:0" data-act="editProduct" data-id="' + p.id + '"><div class="t">' + esc(p.name) +
-        (p.active === false ? ' <span class="badge">غیرفعال</span>' : '') + '</div><div class="s num">' + M(p.price) + ' تومان</div></button>' +
-        '<button class="iconbtn" data-act="moveProduct" data-id="' + p.id + '" data-d="-1" aria-label="بالا"' + (i === 0 ? ' disabled' : '') + '>' + IC.up + '</button>' +
-        '<button class="iconbtn" data-act="moveProduct" data-id="' + p.id + '" data-d="1" aria-label="پایین"' + (i === ps.length - 1 ? ' disabled' : '') + '>' + IC.down + '</button></div>').join('') + '</div>' : '<div class="card empty">محصولی نیست.</div>') +
-        '<button class="btn primary block big" style="margin-top:12px" data-act="editProduct">+ محصول جدید</button>' +
-        '<p class="hint">تغییر قیمت روی سفارش‌های قبلی اثری نداره؛ هر سفارش با قیمت همون لحظه ذخیره شده. به‌جای حذف، محصول رو «غیرفعال» کنید تا گزارش‌های قبلی سالم بمونن.</p>';
+      let h = '<h2>محصولات و قیمت‌ها</h2><div class="btns" style="margin-bottom:6px"><button class="btn primary" data-act="openPrices">ویرایش سریع قیمت‌ها</button>' +
+        '<button class="btn ghost" data-act="editProduct">+ محصول جدید</button></div>';
+      for (const c of C.CATEGORIES) {
+        const list = ps.filter((p) => catOf(p) === c.id);
+        if (!list.length) continue;
+        h += '<div class="pcat-title cat-' + c.id + '">' + c.label + ' <span class="count">' + fa(list.length) + '</span></div><div class="list">' + list.map((p, i) =>
+          '<div class="li"><button class="grow" style="border:0;background:none;text-align:inherit;padding:0" data-act="editProduct" data-id="' + p.id + '"><div class="t">' + esc(p.name) +
+          (p.active === false ? ' <span class="badge">غیرفعال</span>' : '') + '</div><div class="s num">' + (p.price ? M(p.price) + ' تومان' : '<span class="badge gold">بدون قیمت</span>') + '</div></button>' +
+          '<button class="iconbtn" data-act="moveProduct" data-id="' + p.id + '" data-d="-1" aria-label="بالا"' + (i === 0 ? ' disabled' : '') + '>' + IC.up + '</button>' +
+          '<button class="iconbtn" data-act="moveProduct" data-id="' + p.id + '" data-d="1" aria-label="پایین"' + (i === list.length - 1 ? ' disabled' : '') + '>' + IC.down + '</button></div>').join('') + '</div>';
+      }
+      return h + '<p class="hint">تغییر قیمت روی سفارش‌های قبلی اثری نداره؛ هر سفارش با قیمت همون لحظه ذخیره شده. به‌جای حذف، محصول رو «غیرفعال» کنید تا گزارش‌های قبلی سالم بمونن.</p>';
     },
     settings() {
       const s = settings;
@@ -567,8 +619,8 @@
       return '<h2>شرکا و تنظیمات</h2><div class="card"><label class="f">اسم مجموعه</label><input id="st-shop" class="input" value="' + esc(s.shopName) + '"></div>' +
         '<div class="card">' + s.partners.map((p, i) =>
           '<div class="prow"><div><label class="f">شریک ' + fa(i + 1) + '</label><input id="st-n' + i + '" class="input" value="' + esc(p.name) + '"></div>' +
-          '<div><label class="f">رمز</label><input id="st-p' + i + '" class="input center" value="' + esc(p.pin) + '" inputmode="numeric" maxlength="4"></div>' +
-          '<div><label class="f">سهم٪</label><input id="st-s' + i + '" class="input center" value="' + esc(C.pct(sharePct(p))) + '" inputmode="decimal"></div></div>').join('') + '</div>' +
+          '<div><label class="f">رمز</label><input id="st-p' + i + '" class="input center" value="' + esc(p.pin) + '" inputmode="numeric" maxlength="4"></div></div>').join('') +
+        '<div class="hint">سود بین شرکا مساوی تقسیم می‌شه.</div></div>' +
         '<div class="card"><label class="f">پول صندوق دست کیه؟</label><div class="chips">' + s.partners.map((p) =>
           '<button class="chip' + (UI.stHolder === p.id ? ' on' : '') + '" data-act="stHolder" data-id="' + p.id + '">' + esc(p.name) + '</button>').join('') + '</div></div>' +
         '<div class="card"><label class="f">روز کاری تا چه ساعتی از بامداد ادامه داره؟</label><select id="st-cut" class="input">' +
@@ -737,12 +789,32 @@
       return sheetHead(w ? 'برداشت شریک' : 'خرج') + '<div class="card small">' + rows.map((r) => '<div class="row between" style="padding:3px 0"><span class="muted">' + r[0] + '</span><span>' + r[1] + '</span></div>').join('') + '</div>' +
         (e.deleted ? '' : '<div class="btns" style="margin-top:12px"><button class="btn primary" data-act="editExpense" data-id="' + e.id + '">ویرایش</button><button class="btn danger" data-act="deleteExpense" data-id="' + e.id + '">حذف</button></div>');
     },
+    quickPrice(m) {
+      const p = D.products.find((x) => x.id === m.id);
+      return sheetHead('قیمت «' + esc(p.name) + '»') +
+        '<p class="muted small" style="margin-top:0">قیمت این محصول هنوز ثبت نشده. یه بار بنویسید؛ دفعه‌های بعد خودش می‌مونه.</p>' +
+        '<div class="field"><label class="f">قیمت (تومان)</label><input id="qp-price" class="input money" inputmode="numeric" placeholder="۰" autofocus></div>' +
+        '<button class="btn primary big block" style="margin-top:14px" data-act="saveQuickPrice">ثبت قیمت و افزودن به سفارش</button>';
+    },
+    prices() {
+      const ps = products();
+      return sheetHead('قیمت محصولات') +
+        '<p class="muted small" style="margin-top:0">قیمت هر محصول رو بنویسید و آخر «ذخیره» بزنید. تغییر قیمت روی سفارش‌های قبلی اثری نداره.</p>' +
+        C.CATEGORIES.map((c) => {
+          const list = ps.filter((p) => catOf(p) === c.id);
+          return list.length ? '<div class="pcat-title cat-' + c.id + '">' + c.label + '</div><div class="list">' + list.map((p) =>
+            '<div class="li"><div class="grow t">' + esc(p.name) + (p.active === false ? ' <span class="badge">غیرفعال</span>' : '') + '</div>' +
+            '<input class="input money price-in" data-pid="' + p.id + '" inputmode="numeric" value="' + (p.price ? M(p.price) : '') + '" placeholder="قیمت"></div>').join('') + '</div>' : '';
+        }).join('') +
+        '<div class="sticky-save"><button class="btn primary big block" data-act="savePrices">ذخیره قیمت‌ها</button></div>';
+    },
     productForm(m) {
       const p = m.id ? D.products.find((x) => x.id === m.id) : null;
       const f = UI.form;
       return sheetHead(p ? 'ویرایش محصول' : 'محصول جدید') +
         '<div class="field"><label class="f">اسم</label><input class="input" data-f="name" value="' + esc(f.name) + '" autofocus></div>' +
-        '<div class="field"><label class="f">قیمت (تومان)</label><input class="input money" data-f="price" inputmode="numeric" value="' + (f.price ? M(f.price) : '') + '"></div>' +
+        '<div class="field"><label class="f">دسته</label><div class="chips">' + C.CATEGORIES.map((c) => chip('category', c.id, c.label, f.category === c.id)).join('') + '</div></div>' +
+        '<div class="field"><label class="f">قیمت (تومان)</label><input class="input money" data-f="price" inputmode="numeric" value="' + (f.price ? M(f.price) : '') + '" placeholder="خالی = بعداً موقع فروش می‌پرسه"></div>' +
         (p ? '<div class="field"><label class="f">وضعیت</label><div class="chips">' + chip('active', '1', 'فعال (توی صفحه سفارش هست)', f.active === '1') + chip('active', '0', 'غیرفعال', f.active === '0') + '</div></div>' : '') +
         '<button class="btn primary big block" style="margin-top:16px" data-act="saveProduct">ذخیره</button>';
     },
@@ -771,7 +843,6 @@
 
     // --- راه‌اندازی ---
     suHolder(el) { UI.su.holder = Number(el.dataset.i); $('#su-holder').innerHTML = holderChips(); },
-    suAddProduct() { UI.su.products.push({ name: '', price: '' }); render(); },
     async setupGo() {
       const s = UI.su;
       const names = s.partners.map((p) => p.name.trim());
@@ -779,16 +850,9 @@
       if (new Set(names).size !== names.length) return toast('اسم شرکا نباید تکراری باشه', 'err');
       const pins = s.partners.map((p) => C.toEnDigits(p.pin).trim());
       if (pins.some((p) => !/^\d{4}$/.test(p))) return toast('رمز هر نفر باید ۴ رقم باشه', 'err');
-      const shares = s.partners.map((p) => parseFloat(C.toEnDigits(p.share).replace('٫', '.').replace('/', '.')) || 0);
-      const anyShare = shares.some((x) => x > 0);
-      if (anyShare && shares.some((x) => x <= 0)) return toast('یا سهم همه رو بنویسید یا همه رو خالی بذارید (یعنی مساوی)', 'err');
-      const prods = s.products.map((p) => ({ name: p.name.trim(), price: C.parseAmount(p.price) })).filter((p) => p.name || p.price);
-      if (prods.some((p) => !p.name || !p.price)) return toast('برای هر محصول اسم و قیمت بنویسید', 'err');
-      if (!prods.length) return toast('حداقل یک محصول تعریف کنید', 'err');
-      const partners = names.map((n, i) => ({ id: 'p' + (i + 1) + uid().slice(-5), name: n, pin: pins[i], share: anyShare ? shares[i] : 1 }));
+      const partners = names.map((n, i) => ({ id: 'p' + (i + 1) + uid().slice(-5), name: n, pin: pins[i], share: 1 }));
       await saveSettings({ shopName: s.shop.trim() || 'سفره‌خانه', partners, cashHolder: partners[s.holder].id, cutoff: C.DEFAULT_CUTOFF, createdAt: now() });
-      let i = 0;
-      for (const p of prods) await save('products', { id: uid(), name: p.name, price: p.price, active: true, sort: i++, createdAt: now() });
+      await ensureCatalog();
       UI.su = null;
       render();
       toast('آماده‌ست! حالا اسمتون رو انتخاب کنید.');
@@ -808,12 +872,37 @@
     addItem(el) {
       const p = D.products.find((x) => x.id === el.dataset.id);
       if (!p) return;
-      const line = UI.cart.lines.find((l) => l.pid === p.id);
-      if (line) line.qty++;
-      else UI.cart.lines.push({ pid: p.id, name: p.name, price: p.price, qty: 1 });
-      saveCart();
-      if (navigator.vibrate) try { navigator.vibrate(12); } catch (e) { /* */ }
+      if (!p.price) return showModal('quickPrice', { id: p.id });
+      addToCart(p);
+    },
+    setCat(el) { UI.cat = el.dataset.c; LS.set('cat', UI.cat); render(); },
+    reloadApp() { location.reload(); },
+    openPrices: () => showModal('prices'),
+    async saveQuickPrice() {
+      const p = D.products.find((x) => x.id === UI.modal.id);
+      const v = C.parseAmount($('#qp-price').value);
+      if (!v) { toast('قیمت رو بنویسید', 'err'); $('#qp-price').focus(); return; }
+      const n = Object.assign({}, p, { price: v });
+      await save('products', n);
+      await addLog('product', 'قیمت ' + p.name + ' ثبت شد: ' + M(v), p.id);
+      closeModal();
+      addToCart(n);
+      toast('قیمت ' + p.name + ' ثبت شد و به سفارش اضافه شد');
+    },
+    async savePrices() {
+      const ch = [];
+      for (const inp of document.querySelectorAll('#modal [data-pid]')) {
+        const p = D.products.find((x) => x.id === inp.dataset.pid);
+        const v = C.parseAmount(inp.value);
+        if (!p || !v || v === p.price) continue;
+        ch.push(p.name + (p.price ? ' ' + M(p.price) + ' ← ' : ' ') + M(v));
+        await save('products', Object.assign({}, p, { price: v }));
+      }
+      closeModal();
+      if (!ch.length) return toast('تغییری نبود');
+      await addLog('product', 'قیمت‌ها: ' + ch.join('، '));
       render();
+      toast(fa(ch.length) + ' قیمت ذخیره شد');
     },
     checkout: () => showModal('checkout'),
     qty(el) {
@@ -1002,7 +1091,7 @@
     },
     async shareMonthly(el) {
       const mk = el.dataset.m;
-      const r = C.monthlyReport(D, mk, settings.partners);
+      const r = C.monthlyReport(D, mk, equalPartners());
       await shareText('گزارش ماه ' + C.fmtMonth(mk), C.monthlyText(D, r, { shopName: settings.shopName, nameOf, cashHolder: settings.cashHolder }));
     },
     async csvMonthly(el) {
@@ -1032,24 +1121,27 @@
     moreBack() { UI.more = null; render(); },
     editProduct(el) {
       const p = el.dataset.id && D.products.find((x) => x.id === el.dataset.id);
-      UI.form = p ? { name: p.name, price: p.price, active: p.active === false ? '0' : '1' } : { name: '', price: 0, active: '1' };
+      UI.form = p ? { name: p.name, price: p.price, active: p.active === false ? '0' : '1', category: catOf(p) } :
+        { name: '', price: 0, active: '1', category: UI.cat !== 'all' ? UI.cat : 'hookah' };
       showModal('productForm', { id: p ? p.id : null });
     },
     async saveProduct() {
       const f = UI.form;
       const name = (f.name || '').trim();
       if (!name) return toast('اسم محصول رو بنویسید', 'err');
-      if (!f.price) return toast('قیمت رو بنویسید', 'err');
       const old = UI.modal.id && D.products.find((x) => x.id === UI.modal.id);
       if (D.products.some((p) => p.id !== (old && old.id) && norm(p.name) === norm(name))) return toast('محصولی با این اسم هست', 'err');
-      const p = Object.assign({}, old || { id: uid(), createdAt: now(), sort: D.products.length ? Math.max(...D.products.map((x) => x.sort || 0)) + 1 : 0 }, { name, price: f.price, active: f.active !== '0' });
+      const same = D.products.filter((x) => catOf(x) === f.category);
+      const p = Object.assign({}, old || { id: uid(), createdAt: now(), sort: same.length ? Math.max(...same.map((x) => x.sort || 0)) + 1 : 0 },
+        { name, price: f.price || 0, active: f.active !== '0', category: f.category });
       await save('products', p);
-      if (!old) await addLog('product', 'محصول جدید: ' + name + ' — ' + M(p.price), p.id);
+      if (!old) await addLog('product', 'محصول جدید: ' + name + ' (' + C.catLabel(p.category) + ')' + (p.price ? ' — ' + M(p.price) : ''), p.id);
       else {
         const ch = [];
         if (old.name !== p.name) ch.push('اسم «' + old.name + '» ← «' + p.name + '»');
         if (old.price !== p.price) ch.push('قیمت ' + M(old.price) + ' ← ' + M(p.price));
         if ((old.active !== false) !== p.active) ch.push(p.active ? 'فعال شد' : 'غیرفعال شد');
+        if (catOf(old) !== p.category) ch.push('دسته: ' + C.catLabel(p.category));
         if (ch.length) await addLog('product', 'محصول ' + p.name + ': ' + ch.join('، '), p.id);
       }
       closeModal();
@@ -1057,7 +1149,9 @@
       toast('ذخیره شد');
     },
     async moveProduct(el) {
-      const ps = products();
+      const target = D.products.find((p) => p.id === el.dataset.id);
+      if (!target) return;
+      const ps = products().filter((p) => catOf(p) === catOf(target));
       const i = ps.findIndex((p) => p.id === el.dataset.id);
       const j = i + Number(el.dataset.d);
       if (i < 0 || j < 0 || j >= ps.length) return;
@@ -1071,18 +1165,14 @@
       const shop = $('#st-shop').value.trim();
       const names = s.partners.map((p, i) => $('#st-n' + i).value.trim());
       const pins = s.partners.map((p, i) => C.toEnDigits($('#st-p' + i).value.trim()));
-      const shares = s.partners.map((p, i) => parseFloat(C.toEnDigits($('#st-s' + i).value).replace('٫', '.').replace('/', '.')) || 0);
       if (names.some((n) => !n)) return toast('اسم شرکا خالیه', 'err');
       if (new Set(names).size !== names.length) return toast('اسم شرکا نباید تکراری باشه', 'err');
       if (pins.some((p) => !/^\d{4}$/.test(p))) return toast('رمز باید ۴ رقم باشه', 'err');
-      if (shares.some((x) => x <= 0)) return toast('سهم همه باید بیشتر از صفر باشه', 'err');
       const ch = [];
       s.partners.forEach((p, i) => {
         if (p.name !== names[i]) ch.push('اسم «' + p.name + '» ← «' + names[i] + '»');
         if (p.pin !== pins[i]) ch.push('رمز ' + names[i] + ' عوض شد');
-        const before = Math.round(sharePct(p) * 10) / 10;
-        if (Math.abs(before - shares[i]) > 0.05) ch.push('سهم ' + names[i] + ': ' + C.pct(before) + '٪ ← ' + C.pct(shares[i]) + '٪');
-        p.name = names[i]; p.pin = pins[i]; p.share = shares[i];
+        p.name = names[i]; p.pin = pins[i]; p.share = 1;
       });
       if (shop && shop !== s.shopName) { ch.push('اسم مجموعه: ' + shop); s.shopName = shop; }
       if (UI.stHolder && UI.stHolder !== s.cashHolder) { ch.push('صندوق‌دار: ' + names[s.partners.findIndex((p) => p.id === UI.stHolder)]); s.cashHolder = UI.stHolder; }
@@ -1203,6 +1293,7 @@
       await putMany('meta', [data.settings]);
       settings = data.settings;
     }
+    await ensureCatalog();
     const fresh = !me();
     if (!fresh) await addLog('import', 'ادغام فایل پشتیبان' + (data.exportedBy ? ' (' + data.exportedBy + ')' : '') + ': ' + fa(added) + ' مورد جدید، ' + fa(updated) + ' مورد به‌روز');
     if (UI.user && !partnerById(UI.user)) { UI.user = null; LS.set('user', null); }
@@ -1284,7 +1375,7 @@
     if (t === 'auto') document.documentElement.removeAttribute('data-theme');
     else document.documentElement.setAttribute('data-theme', t);
     const meta = document.querySelector('meta[name=theme-color]');
-    if (meta) meta.setAttribute('content', getComputedStyle(document.documentElement).getPropertyValue('--primary').trim() || '#8a3b12');
+    if (meta) meta.setAttribute('content', getComputedStyle(document.documentElement).getPropertyValue('--header').trim() || '#14305a');
   }
 
   // ---------- شروع ----------
@@ -1296,6 +1387,7 @@
       $('#app').innerHTML = '<div class="gate"><h1>حافظه در دسترس نیست</h1><p class="sub">این مرورگر اجازه‌ی ذخیره‌ی اطلاعات نمی‌ده (شاید حالت ناشناس باشه). برنامه رو با Chrome معمولی باز کنید.</p></div>';
       return;
     }
+    try { await ensureCatalog(); } catch (e) { /* منو بعداً دوباره بررسی می‌شود */ }
     if (UI.user && !partnerById(UI.user)) UI.user = null;
     if (UI.cart.editId) {
       const o = D.orders.find((x) => x.id === UI.cart.editId);
@@ -1310,6 +1402,11 @@
     if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
   }
   if ('serviceWorker' in navigator && location.protocol !== 'file:') {
+    const hadController = !!navigator.serviceWorker.controller;
+    // وقتی نسخه‌ی جدید برنامه دانلود شد، دکمه‌ی «به‌روزرسانی» نشان بده (بدون اینکه وسط کار صفحه عوض شود)
+    navigator.serviceWorker.addEventListener('controllerchange', () => {
+      if (hadController && !UI.updateReady) { UI.updateReady = true; if (settings && me() && UI.tab === 'order') render(); }
+    });
     window.addEventListener('load', () => navigator.serviceWorker.register('sw.js').catch(() => {}));
   }
   window.__sofre = { D, UI, get settings() { return settings; } }; // برای عیب‌یابی

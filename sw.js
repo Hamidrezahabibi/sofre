@@ -1,12 +1,15 @@
 /* کش برنامه برای کار بدون اینترنت. با هر تغییر در فایل‌ها، VERSION را بالا ببرید. */
-const VERSION = 'sofre-v1.0.0';
+const VERSION = 'sofre-v1.1.0';
 const FILES = [
   './',
   './index.html',
   './core.js',
   './app.js',
   './manifest.webmanifest',
-  './fonts/Vazirmatn.woff2',
+  './fonts/estedad-arabic.woff2',
+  './fonts/estedad-latin.woff2',
+  './fonts/lalezar-arabic.woff2',
+  './fonts/lalezar-latin.woff2',
   './icons/icon.svg',
   './icons/icon-192.png',
   './icons/icon-512.png',
@@ -17,7 +20,8 @@ self.addEventListener('install', (e) => {
   // هر فایل جدا؛ اگر یکی (مثلاً آیکون) نرسید، بقیه باز هم کش شوند
   e.waitUntil(
     caches.open(VERSION)
-      .then((c) => Promise.all(FILES.map((f) => c.add(f).catch(() => {}))))
+      // cache: 'reload' تا نسخه‌ی تازه از سرور گرفته شود، نه از حافظه‌ی موقت مرورگر
+      .then((c) => Promise.all(FILES.map((f) => c.add(new Request(f, { cache: 'reload' })).catch(() => {}))))
       .then(() => self.skipWaiting())
   );
 });

@@ -15,6 +15,42 @@
   const EXPENSE_CATS = ['مواد اولیه', 'تنباکو و زغال', 'چای و نوشیدنی', 'قبض', 'اجاره', 'حقوق', 'تعمیرات', 'سایر'];
   const FUND = 'fund'; // پرداخت از صندوق مجموعه
 
+  // ---------- دسته‌ها و منوی پیش‌فرض ----------
+  const CATEGORIES = [
+    { id: 'hookah', label: 'قلیان' },
+    { id: 'food', label: 'غذا' },
+    { id: 'drink', label: 'نوشیدنی' },
+    { id: 'other', label: 'سایر' },
+  ];
+  const CAT_ORDER = { hookah: 0, food: 1, drink: 2, other: 3 };
+  const catLabel = (id) => (CATEGORIES.find((c) => c.id === id) || CATEGORIES[3]).label;
+  // شناسه‌ها ثابت‌اند تا روی همه‌ی گوشی‌ها یکی باشند و موقع ادغام فایل تکراری نشوند
+  const DEFAULT_PRODUCTS = [
+    ['d-h-dosib-nakhl', 'دوسیب نخل', 'hookah'],
+    ['d-h-dosib-fakher', 'دوسیب فاخر', 'hookah'],
+    ['d-h-dosib-nana', 'دوسیب نعنا', 'hookah'],
+    ['d-h-porteghal-nana', 'پرتقال نعنا', 'hookah'],
+    ['d-h-adams-nana', 'آدامس نعنا', 'hookah'],
+    ['d-h-limo-nana', 'لیمو نعنا', 'hookah'],
+    ['d-h-hendevane-nana', 'هندوانه نعنا', 'hookah'],
+    ['d-h-angur-nana', 'انگور نعنا', 'hookah'],
+    ['d-h-blueberry', 'بلوبری', 'hookah'],
+    ['d-h-albalu', 'آلبالو', 'hookah'],
+    ['d-h-holu', 'هلو', 'hookah'],
+    ['d-h-talebi', 'طالبی', 'hookah'],
+    ['d-h-toot-farangi', 'توت‌فرنگی', 'hookah'],
+    ['d-h-love66', 'لاو ۶۶', 'hookah'],
+    ['d-h-nana', 'نعنا', 'hookah'],
+    ['d-f-omlet', 'املت', 'food'],
+    ['d-d-chai', 'چای', 'drink'],
+  ].map(([id, name, category], i) => ({ id, name, category, sort: i }));
+  function guessCategory(name) {
+    const n = String(name || '');
+    if (/قلیان|قلیون|دوسیب|نعنا|آدامس|لاو|بلوبری|آلبالو|طالبی|هلو|توت/.test(n)) return 'hookah';
+    if (/چای|چایی|قهوه|دمنوش|نوشابه|شربت|دوغ|آب|نسکافه|شیر/.test(n)) return 'drink';
+    return 'food';
+  }
+
   // ---------- اعداد ----------
   const pad = (n) => String(n).padStart(2, '0');
   const FA_DIGITS = '۰۱۲۳۴۵۶۷۸۹';
@@ -160,13 +196,16 @@
 
   // ---------- گزارش ----------
   function periodReport(db, inPeriod) {
+    const pcat = {};
+    for (const p of db.products || []) pcat[p.id] = p.category;
+    const catOf = (it) => it.cat || pcat[it.pid] || guessCategory(it.name);
     const all = db.orders.filter((o) => inPeriod(o.businessDay));
     const live = all.filter((o) => !o.deleted);
     const closed = live.filter((o) => o.status !== 'open');
     const open = live.filter((o) => o.status === 'open');
     const r = {
       count: 0, sales: 0, cash: 0, card: 0, credit: 0, discount: 0,
-      items: {}, byUser: {},
+      items: {}, byUser: {}, byCat: {},
       orders: live, open, openCount: open.length, openAmount: sumBy(open, orderTotal),
       deletedCount: all.length - live.length,
     };
@@ -183,6 +222,10 @@
         const cur = r.items[k] || (r.items[k] = { name: it.name, qty: 0, amount: 0 });
         cur.qty += it.qty;
         cur.amount += it.qty * it.price;
+        const cid = catOf(it);
+        const cc = r.byCat[cid] || (r.byCat[cid] = { id: cid, label: catLabel(cid), qty: 0, amount: 0 });
+        cc.qty += it.qty;
+        cc.amount += it.qty * it.price;
       }
       const u = r.byUser[o.by] || (r.byUser[o.by] = { id: o.by, name: o.byName, count: 0, amount: 0 });
       u.count++;
@@ -278,6 +321,11 @@
 
   // ---------- متن گزارش برای ارسال ----------
   const LINE = '━━━━━━━━━━━━';
+  function catLines(r) {
+    return Object.values(r.byCat)
+      .sort((a, b) => (CAT_ORDER[a.id] ?? 9) - (CAT_ORDER[b.id] ?? 9))
+      .map((c) => '• ' + c.label + ': ' + fa(c.qty) + ' عدد — ' + money(c.amount));
+  }
   function itemLines(r) {
     return Object.values(r.items)
       .sort((a, b) => b.amount - a.amount)
@@ -319,6 +367,8 @@
       }
       for (const w of r.withdraw.list) L.push('   - برداشت ' + nameOf(w.partnerId) + ': ' + money(w.amount));
     }
+    const cl = catLines(r);
+    if (cl.length > 1) L.push(LINE, 'به تفکیک دسته:', ...cl);
     const il = itemLines(r);
     if (il.length) L.push(LINE, 'اقلام فروخته‌شده:', ...il);
     const ul = userLines(r, nameOf);
@@ -336,14 +386,16 @@
     L.push('🧾 خرج کل: ' + money(r.expense.total) + ' تومان');
     for (const [cat, amt] of Object.entries(r.expense.byCat).sort((a, b) => b[1] - a[1])) L.push('   ' + cat + ': ' + money(amt));
     L.push('📈 سود: ' + money(r.settle.profit) + ' تومان');
-    L.push(LINE, 'حساب شرکا:');
+    L.push(LINE, 'حساب شرکا (سود مساوی تقسیم می‌شه):');
     for (const row of r.settle.rows) {
-      L.push('• ' + row.name + ' (' + pct(row.sharePct) + '٪): سهم سود ' + money(row.shareAmt) +
+      L.push('• ' + row.name + ': سهم سود ' + money(row.shareAmt) +
         (row.paid ? ' + خرج از جیب ' + money(row.paid) : '') +
         (row.took ? ' − برداشت ' + money(row.took) : '') + ' = ' + money(row.due));
     }
     L.push('مانده صندوق (دست ' + (nameOf(ctx.cashHolder) || 'صندوق‌دار') + '): ' + money(r.settle.fundBalance));
     L.push(LINE, 'تسویه:', ...settlementLines(r.settle, ctx.cashHolder, nameOf));
+    const cl = catLines(r);
+    if (cl.length) L.push(LINE, 'به تفکیک دسته:', ...cl);
     const il = itemLines(r);
     if (il.length) L.push(LINE, 'اقلام فروخته‌شده:', ...il);
     L.push(LINE, '📌 کل طلب نسیه تا الان: ' + money(totalOutstanding(db)) + ' تومان');
@@ -402,6 +454,7 @@
 
   return {
     DEFAULT_CUTOFF, MONTHS, WEEKDAYS, METHOD_LABEL, STATUS_LABEL, EXPENSE_CATS, FUND,
+    CATEGORIES, CAT_ORDER, catLabel, DEFAULT_PRODUCTS, guessCategory,
     pad, fa, toEnDigits, parseAmount, money, pct, groupDigits,
     dayKey, businessDay, keyToDate, addDays, g2j, jalali, fmtDay, fmtDayShort, jalaliStr,
     monthKey, fmtMonth, shiftMonth, fmtTime, fmtDateTime,
